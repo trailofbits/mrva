@@ -37,10 +37,16 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
-          cache: "poetry"
+          cache: ${{ matrix.python-version != '3.9' && 'poetry' || '' }}
+      # Poetry's bundled virtualenv can no longer create Python 3.9 environments.
+      - name: Create the Python 3.9 environment with the standard library
+        if: matrix.python-version == '3.9'
+        run: python -m venv .venv
+      - name: Select the test interpreter
+        if: matrix.python-version != '3.9'
+        run: poetry env use ${{ matrix.python-version }}
       - name: Run CI
         run: |
-          poetry env use ${{ matrix.python-version }}
           poetry install --with dev
           poetry run pre-commit run --all
           poetry run pytest --cov
