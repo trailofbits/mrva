@@ -1,5 +1,7 @@
 import collections
 import dataclasses
+import fnmatch
+import functools
 import json
 
 from mrva import util
@@ -93,16 +95,25 @@ class SARIFLocation:
         return self.location["region"].get("endColumn", "$")
 
     @property
-    def context_snippet(self):
-        # --sarif-add-snippets provides this data
+    def snippet_text(self):
+        # CodeQL --sarif-add-snippets provides this data
         text = self.location.get("contextRegion", {}).get("snippet", {}).get("text")
+
+        if text is None:
+            # Semgrep --sarif provides this data
+            text = self.location.get("region", {}).get("snippet", {}).get("text")
 
         # rstrip because CodeQL includes the last line's newline for some reason
         return text.rstrip() if text is not None else text
 
     @property
-    def context_start_line(self):
-        return self.location["contextRegion"]["startLine"]
+    def snippet_start_line(self):
+        # CodeQL's contextRegion begins before the matched region
+        if "contextRegion" in self.location:
+            return self.location["contextRegion"]["startLine"]
+
+        # Semgrep's region snippet begins at the match itself
+        return self.start_line
 
 
 class SARIFResult:
@@ -111,14 +122,20 @@ class SARIFResult:
 
     @property
     def rule_id(self):
-        return self.result["rule"]["id"]
+        try:
+            # CodeQL
+            return self.result["rule"]["id"]
+        except KeyError:
+            # Semgrep
+            return self.result["ruleId"]
 
     @property
     def message(self):
         return self.result["message"]["text"]
 
+    @functools.cache
     def locations(self, flows=True):
-        # Assume only path-problem query kinds have codeFlows
+        # Assume only CodeQL path-problem query kinds have codeFlows
         has_code_flows = "codeFlows" in self.result
 
         if flows and has_code_flows:
@@ -155,13 +172,40 @@ class SARIFOutput:
         return [SARIFResult(r) for r in self.first_run["results"]]
 
     def artifact_contents(self, index):
-        # --sarif-add-file-contents provides this data
+        # CodeQL --sarif-add-file-contents provides this data
         return self.first_run["artifacts"][index].get("contents", {}).get("text")
+
+    def matching_results(
+        self,
+        select_ids=None,
+        ignore_ids=None,
+        select_paths=None,
+        ignore_paths=None,
+    ):
+        def matches_any(patterns, value):
+            return any(fnmatch.fnmatchcase(value, p) for p in patterns)
+
+        def keep(result):
+            if select_ids and not matches_any(select_ids, result.rule_id):
+                return False
+            if ignore_ids and matches_any(ignore_ids, result.rule_id):
+                return False
+            if select_paths or ignore_paths:
+                # For CodeQL path-problem results this is the sink;
+                # otherwise the only primary location.
+                path = result.locations()[-1].path
+                if select_paths and not matches_any(select_paths, path):
+                    return False
+                if ignore_paths and matches_any(ignore_paths, path):
+                    return False
+            return True
+
+        return util.partition(self.results, keep)
 
     def numbered_lines(self, location, context):
         contents = (
-            location.context_snippet
-            if location.context_snippet is not None
+            location.snippet_text
+            if location.snippet_text is not None
             else self.artifact_contents(location.artifact_index)
         )
 
@@ -170,13 +214,13 @@ class SARIFOutput:
 
         lines = contents.split("\n")
 
-        if location.context_snippet is not None:
-            # Assume --sarif-add-snippets provides contextRegion, which
+        if location.snippet_text is not None:
+            # Assume CodeQL --sarif-add-snippets provides contextRegion, which
             # hardcodes two lines of context. In this situation output all
             # the snippet content provided.
             list_start = 0
             end = len(lines)
-            line_start = location.context_start_line
+            line_start = location.snippet_start_line
         else:
             start = location.start_line - context.before
             end = location.end_line + context.after
